@@ -1150,12 +1150,12 @@ function openReportOptions(clientId){
         <div id="rp-ola-fields" class="hidden" style="margin-top:10px;">
           <div class="frow">
             <div style="flex:1;"><label class="flbl">Capital (ARS)</label><input class="fi" type="number" id="rp-ola-capital" placeholder="Ej: 5000000" step="0.01"></div>
-            <div style="flex:1;"><label class="flbl">Inicio de Ola</label><input class="fi" type="date" id="rp-ola-inicio"></div>
+            <div style="flex:1;"><label class="flbl">Inicio de Ola (fecha de cierre)</label><input class="fi" type="date" id="rp-ola-inicio"></div>
           </div>
           <label class="flbl">Tasa anual (TNA %) <span style="color:var(--muted);font-weight:400;">— cambia seguido, revisála</span></label>
           <input class="fi" type="number" id="rp-ola-tasa" value="40" step="0.01" style="margin-bottom:10px;">
           <button class="ib" style="width:100%;padding:9px;" onclick="agregarOla()">+ Agregar / actualizar Ola</button>
-          <div style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5;">Producto de renta fija anual en pesos: capital inmovilizado 12 meses, interés acreditado todos los meses (12 cobros de renta) + devolución del capital al mes 12. Se suma al Flujo de Cobros del cliente sin tocar los demás instrumentos.</div>
+          <div style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5;">Capital inmovilizado 12 meses, interés acreditado todos los meses (el día siguiente al cierre, ej. cerrás el 1 → cobrás el 2 de cada mes) + devolución del capital al mes 12. Si el cobro cae sábado o domingo se corre al lunes — un feriado entre semana no se corrige solo, revisalo a mano. Se suma al Flujo de Cobros del cliente sin tocar los demás instrumentos.</div>
           <div id="rp-ola-result" style="display:none;margin-top:8px;padding:9px 12px;border-radius:var(--r);font-size:12px;font-weight:600;"></div>
         </div>
       </div>
@@ -1324,10 +1324,26 @@ function addMonthsClamped(dateStr,n){
   const nd=Math.min(d,daysInMonth);
   return `${ny}-${String(nm+1).padStart(2,'0')}-${String(nd).padStart(2,'0')}`;
 }
+function addDaysSimple(dateStr,n){
+  const[y,m,d]=dateStr.split('-').map(Number);
+  const dt=new Date(y,m-1,d+n);
+  return `${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,'0')}-${String(dt.getDate()).padStart(2,'0')}`;
+}
+// Corrimiento por fin de semana (sábado/domingo -> lunes siguiente). OJO: esta sesión no tiene
+// forma de verificar el calendario oficial de feriados de Argentina, así que un feriado entre
+// semana NO se corrige acá — si un cobro cae cerca de uno, hay que ajustarlo a mano.
+function shiftToBusinessDay(dateStr){
+  const[y,m,d]=dateStr.split('-').map(Number);
+  const dow=new Date(y,m-1,d).getDay(); // 0=domingo … 6=sábado
+  if(dow===6)return addDaysSimple(dateStr,2);
+  if(dow===0)return addDaysSimple(dateStr,1);
+  return dateStr;
+}
 // Ola YONT: producto de renta fija anual en pesos — capital inmovilizado 12 meses, con renta
-// mensual (interés acreditado todos los meses) y devolución del capital al mes 12. Se carga a
-// mano (no viene en ningún archivo) y se suma al flujo de cobros del cliente sin tocar los demás
-// instrumentos (fullReplace:false — ver applyFlowsImport).
+// mensual (interés acreditado todos los meses) y devolución del capital al mes 12. El cobro cae
+// el día siguiente al cierre (ej. cerrás el 1, cobrás el 2 de cada mes), corrido al lunes si cae
+// fin de semana. Se carga a mano (no viene en ningún archivo) y se suma al flujo de cobros del
+// cliente sin tocar los demás instrumentos (fullReplace:false — ver applyFlowsImport).
 async function agregarOla(){
   const capital=parseFloat(document.getElementById('rp-ola-capital').value);
   const inicio=document.getElementById('rp-ola-inicio').value;
@@ -1338,16 +1354,17 @@ async function agregarOla(){
   }
   const montoRenta=Math.round(capital*(tasaAnual/12/100)*100)/100;
   const ticker=`OLA ${fmtDateShort(inicio)}`;
-  const vencimiento=addMonthsClamped(inicio,12);
+  const anchor=addDaysSimple(inicio,1); // el cobro empieza el día siguiente al cierre
+  const vencimiento=shiftToBusinessDay(addMonthsClamped(anchor,12));
   const parsed=[];
   for(let i=1;i<=12;i++){
-    parsed.push({ticker,tipo:'Renta',moneda:'ARS',fecha:addMonthsClamped(inicio,i),monto:montoRenta});
+    parsed.push({ticker,tipo:'Renta',moneda:'ARS',fecha:shiftToBusinessDay(addMonthsClamped(anchor,i)),monto:montoRenta});
   }
   parsed.push({ticker,tipo:'Amortización',moneda:'ARS',fecha:vencimiento,monto:capital});
   setOlaStatus('Guardando…',true);
   const result=await applyFlowsImport(currentReportClientId,parsed,{fullReplace:false});
   if(!result)return;
-  setOlaStatus(`✓ Ola cargada — 12 cobros mensuales de ${fmtMoney(montoRenta,'ARS')} + devolución de capital ${fmtMoney(capital,'ARS')} el ${fmtDateShort(vencimiento)}`,true);
+  setOlaStatus(`✓ Ola cargada — 12 cobros mensuales de ${fmtMoney(montoRenta,'ARS')} (el primero el ${fmtDateShort(shiftToBusinessDay(addMonthsClamped(anchor,1)))}) + devolución de capital ${fmtMoney(capital,'ARS')} el ${fmtDateShort(vencimiento)}. Revisá a mano si alguna fecha cae en feriado.`,true);
   toast('✓ Ola agregada al flujo de cobros');
 }
 function handleMovimientosReportFile(file){

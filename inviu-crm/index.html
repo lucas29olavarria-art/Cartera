@@ -1135,6 +1135,11 @@ function openReportOptions(clientId){
       <div class="upl" onclick="document.getElementById('rp-tenencias-file').click()">📄 Tocá para elegir el archivo</div>
       <div id="rp-tenencias-status" style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5;">Se guarda un historial de esta posición para poder mostrar qué cambió entre reportes.</div>
       <div id="rp-tenencias-result" style="display:none;margin-top:8px;padding:9px 12px;border-radius:var(--r);font-size:12px;font-weight:600;"></div>
+      <label class="flbl" style="margin-top:14px;">Archivo de Flujo de Cobros proyectado (.xlsx) <span style="color:var(--muted);font-weight:400;">(opcional)</span></label>
+      <input type="file" id="rp-flujocaja-file" accept=".xlsx,.xls" style="display:none;" onchange="handleFlujoCajaFile(this.files[0])">
+      <div class="upl" onclick="document.getElementById('rp-flujocaja-file').click()">📄 Tocá para elegir el archivo</div>
+      <div id="rp-flujocaja-status" style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5;">Si compraste un bono nuevo o cambió algún nominal, subí acá el mismo export de "Flujo de Cobros" que usás en Importar — actualiza los cobros proyectados del cliente antes de generar el informe. Si no cambió nada, no hace falta.</div>
+      <div id="rp-flujocaja-result" style="display:none;margin-top:8px;padding:9px 12px;border-radius:var(--r);font-size:12px;font-weight:600;"></div>
     </div>
     <div id="rp-flujo-fields" class="hidden">
       <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--soft);margin:6px 0 16px;">
@@ -1242,6 +1247,38 @@ function setMovimientosReportStatus(msg,ok){
   box.style.background=ok?'rgba(45,212,160,.12)':'rgba(240,108,108,.12)';
   box.style.border='1px solid '+(ok?'rgba(45,212,160,.4)':'rgba(240,108,108,.4)');
   box.style.color=ok?'var(--green)':'var(--red)';
+}
+function setFlujoCajaStatus(msg,ok){
+  const box=document.getElementById('rp-flujocaja-result');
+  box.style.display='block';
+  box.textContent=msg;
+  box.style.background=ok?'rgba(45,212,160,.12)':'rgba(240,108,108,.12)';
+  box.style.border='1px solid '+(ok?'rgba(45,212,160,.4)':'rgba(240,108,108,.4)');
+  box.style.color=ok?'var(--green)':'var(--red)';
+}
+function handleFlujoCajaFile(file){
+  const box=document.getElementById('rp-flujocaja-result');
+  box.style.display='none';
+  if(!file)return;
+  setFlujoCajaStatus('Leyendo archivo…',true);
+  const reader=new FileReader();
+  reader.onload=async e=>{
+    try{
+      const rows=rowsFromWorkbook(e.target.result);
+      const parsed=parseFlowRows(rows);
+      if(!parsed.length){
+        setFlujoCajaStatus('⚠ No se encontraron flujos. Verificá que sea el export de "Flujo de Cobros" correcto.',false);
+        return;
+      }
+      const result=await applyFlowsImport(currentReportClientId,parsed);
+      if(!result)return;
+      setFlujoCajaStatus(`✓ Flujo actualizado — ${result.inserted} nuevo(s) · ${result.updated} actualizado(s) · ${result.preserved} ya cobrado(s) sin tocar${result.removed?` · ${result.removed} borrado(s) por venta`:''}`,true);
+      toast('✓ Flujo de cobros actualizado');
+    }catch(err){
+      setFlujoCajaStatus('⚠ Error leyendo el archivo: '+err.message,false);
+    }
+  };
+  reader.readAsArrayBuffer(file);
 }
 function handleMovimientosReportFile(file){
   pendingMovimientosReport=null;
@@ -2713,10 +2750,11 @@ function showImportPreview(){
     <button class="ib pri" style="width:100%;padding:10px;" onclick="confirmImport()">📥 Importar ${impParsed.length} flujos${removeTickers.length?` y borrar ${removeTickers.length} instrumento(s) vendido(s)`:''}</button>
   `;
 }
-async function confirmImport(){
-  const clientId=document.getElementById('imp-cli').value;
-  if(!clientId||!impParsed.length)return;
-  toast('Importando…');
+// Fusiona un flujo de cobros recién parseado con lo que ya hay guardado para ese cliente:
+// preserva lo ya cobrado, actualiza montos pendientes que cambiaron, agrega lo nuevo, y borra
+// los cobros pendientes de instrumentos que ya no aparecen en el archivo (se asume que se vendieron).
+// La usan tanto la pestaña Importar como la carga de "Flujo de Cobros" del Reporte para el cliente.
+async function applyFlowsImport(clientId,parsed){
   const existingByKey=new Map();
   DB.flows.filter(f=>f.clientId===clientId).forEach(f=>{
     existingByKey.set(`${f.ticker}|${f.tipo}|${f.fecha}`,f);
@@ -2724,7 +2762,7 @@ async function confirmImport(){
   const toInsert=[];
   const toUpdate=[];
   let preserved=0;
-  impParsed.forEach(f=>{
+  parsed.forEach(f=>{
     const key=`${f.ticker}|${f.tipo}|${f.fecha}`;
     const match=existingByKey.get(key);
     if(match){
@@ -2740,28 +2778,36 @@ async function confirmImport(){
   });
   // Instrumentos que no aparecen para nada en el archivo nuevo: asumimos que se vendieron, y se borran
   // sus cobros pendientes (lo ya cobrado nunca se toca, queda como historial real).
-  const newTickers=new Set(impParsed.map(f=>f.ticker));
+  const newTickers=new Set(parsed.map(f=>f.ticker));
   const toRemove=DB.flows.filter(f=>f.clientId===clientId&&!f.cobrado&&!newTickers.has(f.ticker));
   for(const u of toUpdate){
     const{error}=await sb.from('flows').update({monto:u.monto}).eq('id',u.id);
-    if(error){dbError(error);return;}
+    if(error){dbError(error);return null;}
   }
   if(toInsert.length){
     const rows=toInsert.map(f=>({id:f.id,client_id:f.clientId,ticker:f.ticker,tipo:f.tipo,moneda:f.moneda,fecha:f.fecha,monto:f.monto,cobrado:false,source:'import'}));
     const{error}=await sb.from('flows').insert(rows);
-    if(error){dbError(error);return;}
+    if(error){dbError(error);return null;}
     DB.flows.push(...toInsert);
   }
   for(const r of toRemove){
     const{error}=await sb.from('flows').delete().eq('id',r.id);
-    if(error){dbError(error);return;}
+    if(error){dbError(error);return null;}
   }
   if(toRemove.length){
     const removedIds=new Set(toRemove.map(r=>r.id));
     DB.flows=DB.flows.filter(f=>!removedIds.has(f.id));
   }
+  return{inserted:toInsert.length,updated:toUpdate.length,preserved,removed:toRemove.length};
+}
+async function confirmImport(){
+  const clientId=document.getElementById('imp-cli').value;
+  if(!clientId||!impParsed.length)return;
+  toast('Importando…');
+  const result=await applyFlowsImport(clientId,impParsed);
+  if(!result)return;
   impParsed=[];
-  toast(`✓ ${toInsert.length} nuevo(s) · ${toUpdate.length} actualizado(s) · ${preserved} ya cobrado(s) sin tocar · ${toRemove.length} borrado(s) por venta`);
+  toast(`✓ ${result.inserted} nuevo(s) · ${result.updated} actualizado(s) · ${result.preserved} ya cobrado(s) sin tocar · ${result.removed} borrado(s) por venta`);
   nav('cal');
 }
 

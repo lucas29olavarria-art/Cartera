@@ -1143,6 +1143,22 @@ function openReportOptions(clientId){
       <div class="upl" onclick="document.getElementById('rp-flujocaja-file').click()">📄 Tocá para elegir el archivo</div>
       <div id="rp-flujocaja-status" style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5;">Si compraste un bono nuevo o cambió algún nominal, subí acá el mismo export de "Flujo de Cobros" que usás en Importar — actualiza los cobros proyectados del cliente antes de generar el informe. Si no cambió nada, no hace falta.</div>
       <div id="rp-flujocaja-result" style="display:none;margin-top:8px;padding:9px 12px;border-radius:var(--r);font-size:12px;font-weight:600;"></div>
+      <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px;">
+        <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--soft);cursor:pointer;" onclick="toggleOlaFields()">
+          <span id="rp-ola-toggle-icon">▸</span> Ola YONT (opcional)
+        </label>
+        <div id="rp-ola-fields" class="hidden" style="margin-top:10px;">
+          <div class="frow">
+            <div style="flex:1;"><label class="flbl">Capital (ARS)</label><input class="fi" type="number" id="rp-ola-capital" placeholder="Ej: 5000000" step="0.01"></div>
+            <div style="flex:1;"><label class="flbl">Inicio de Ola</label><input class="fi" type="date" id="rp-ola-inicio"></div>
+          </div>
+          <label class="flbl">Tasa anual (TNA %) <span style="color:var(--muted);font-weight:400;">— cambia seguido, revisála</span></label>
+          <input class="fi" type="number" id="rp-ola-tasa" value="40" step="0.01" style="margin-bottom:10px;">
+          <button class="ib" style="width:100%;padding:9px;" onclick="agregarOla()">+ Agregar / actualizar Ola</button>
+          <div style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5;">Producto de renta fija anual en pesos: capital inmovilizado 12 meses, interés acreditado todos los meses (12 cobros de renta) + devolución del capital al mes 12. Se suma al Flujo de Cobros del cliente sin tocar los demás instrumentos.</div>
+          <div id="rp-ola-result" style="display:none;margin-top:8px;padding:9px 12px;border-radius:var(--r);font-size:12px;font-weight:600;"></div>
+        </div>
+      </div>
     </div>
     <div id="rp-flujo-fields" class="hidden">
       <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--soft);margin:6px 0 16px;">
@@ -1282,6 +1298,57 @@ function handleFlujoCajaFile(file){
     }
   };
   reader.readAsArrayBuffer(file);
+}
+function toggleOlaFields(){
+  const box=document.getElementById('rp-ola-fields');
+  const willShow=box.classList.contains('hidden');
+  box.classList.toggle('hidden',!willShow);
+  document.getElementById('rp-ola-toggle-icon').textContent=willShow?'▾':'▸';
+}
+function setOlaStatus(msg,ok){
+  const box=document.getElementById('rp-ola-result');
+  box.style.display='block';
+  box.textContent=msg;
+  box.style.background=ok?'rgba(45,212,160,.12)':'rgba(240,108,108,.12)';
+  box.style.border='1px solid '+(ok?'rgba(45,212,160,.4)':'rgba(240,108,108,.4)');
+  box.style.color=ok?'var(--green)':'var(--red)';
+}
+// Suma N meses a una fecha "YYYY-MM-DD" sin el auto-rollover de Date (ej. 31 de enero + 1 mes
+// no se va a marzo): si el mes destino no tiene ese día, lo recorta al último día de ese mes.
+function addMonthsClamped(dateStr,n){
+  const[y,m,d]=dateStr.split('-').map(Number);
+  const totalMonth=(m-1)+n;
+  const ny=y+Math.floor(totalMonth/12);
+  const nm=((totalMonth%12)+12)%12;
+  const daysInMonth=new Date(ny,nm+1,0).getDate();
+  const nd=Math.min(d,daysInMonth);
+  return `${ny}-${String(nm+1).padStart(2,'0')}-${String(nd).padStart(2,'0')}`;
+}
+// Ola YONT: producto de renta fija anual en pesos — capital inmovilizado 12 meses, con renta
+// mensual (interés acreditado todos los meses) y devolución del capital al mes 12. Se carga a
+// mano (no viene en ningún archivo) y se suma al flujo de cobros del cliente sin tocar los demás
+// instrumentos (fullReplace:false — ver applyFlowsImport).
+async function agregarOla(){
+  const capital=parseFloat(document.getElementById('rp-ola-capital').value);
+  const inicio=document.getElementById('rp-ola-inicio').value;
+  const tasaAnual=parseFloat(document.getElementById('rp-ola-tasa').value);
+  if(!capital||capital<=0||!inicio||!tasaAnual||tasaAnual<=0){
+    setOlaStatus('⚠ Completá capital, fecha de inicio y tasa anual.',false);
+    return;
+  }
+  const montoRenta=Math.round(capital*(tasaAnual/12/100)*100)/100;
+  const ticker=`OLA ${fmtDateShort(inicio)}`;
+  const vencimiento=addMonthsClamped(inicio,12);
+  const parsed=[];
+  for(let i=1;i<=12;i++){
+    parsed.push({ticker,tipo:'Renta',moneda:'ARS',fecha:addMonthsClamped(inicio,i),monto:montoRenta});
+  }
+  parsed.push({ticker,tipo:'Amortización',moneda:'ARS',fecha:vencimiento,monto:capital});
+  setOlaStatus('Guardando…',true);
+  const result=await applyFlowsImport(currentReportClientId,parsed,{fullReplace:false});
+  if(!result)return;
+  setOlaStatus(`✓ Ola cargada — 12 cobros mensuales de ${fmtMoney(montoRenta,'ARS')} + devolución de capital ${fmtMoney(capital,'ARS')} el ${fmtDateShort(vencimiento)}`,true);
+  toast('✓ Ola agregada al flujo de cobros');
 }
 function handleMovimientosReportFile(file){
   pendingMovimientosReport=null;
@@ -2757,7 +2824,7 @@ function showImportPreview(){
 // preserva lo ya cobrado, actualiza montos pendientes que cambiaron, agrega lo nuevo, y borra
 // los cobros pendientes de instrumentos que ya no aparecen en el archivo (se asume que se vendieron).
 // La usan tanto la pestaña Importar como la carga de "Flujo de Cobros" del Reporte para el cliente.
-async function applyFlowsImport(clientId,parsed){
+async function applyFlowsImport(clientId,parsed,{fullReplace=true}={}){
   const existingByKey=new Map();
   DB.flows.filter(f=>f.clientId===clientId).forEach(f=>{
     existingByKey.set(`${f.ticker}|${f.tipo}|${f.fecha}`,f);
@@ -2780,9 +2847,11 @@ async function applyFlowsImport(clientId,parsed){
     }
   });
   // Instrumentos que no aparecen para nada en el archivo nuevo: asumimos que se vendieron, y se borran
-  // sus cobros pendientes (lo ya cobrado nunca se toca, queda como historial real).
+  // sus cobros pendientes (lo ya cobrado nunca se toca, queda como historial real). Solo aplica cuando
+  // "parsed" representa el archivo COMPLETO de flujo de bonos (fullReplace); una carga parcial (ej. una
+  // sola Ola) nunca debe borrar los cobros de otros instrumentos que no vinieron en esta carga.
   const newTickers=new Set(parsed.map(f=>f.ticker));
-  const toRemove=DB.flows.filter(f=>f.clientId===clientId&&!f.cobrado&&!newTickers.has(f.ticker));
+  const toRemove=fullReplace?DB.flows.filter(f=>f.clientId===clientId&&!f.cobrado&&!newTickers.has(f.ticker)):[];
   for(const u of toUpdate){
     const{error}=await sb.from('flows').update({monto:u.monto}).eq('id',u.id);
     if(error){dbError(error);return null;}
